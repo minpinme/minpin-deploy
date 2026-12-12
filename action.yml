@@ -1,0 +1,74 @@
+name: MinPin Deploy
+description: Build a CAR from a directory with Kubo and deploy it to MinPin pinning.
+author: MinPin
+branding:
+  icon: upload-cloud
+  color: blue
+
+inputs:
+  path:
+    description: Directory to deploy, such as your build output. Required. A directory containing a .git entry is refused.
+    required: true
+  token:
+    description: MinPin API token with the pinning:write scope. Pass it from a secret.
+    required: true
+  api-url:
+    description: Pinning API base URL.
+    required: false
+    default: https://pinning.minpin.me/api/v1
+  ipns-name:
+    description: Custodial IPNS name (k51...) to point at the new root. Leave empty to skip.
+    required: false
+    default: ""
+  kubo-version:
+    description: Kubo version to install. Only versions with a checksum pinned in this action work.
+    required: false
+    default: 0.43.2
+
+outputs:
+  cid:
+    description: Root CID of the deployed directory.
+    value: ${{ steps.deploy.outputs.cid }}
+  url:
+    description: Gateway URL of the deployed directory.
+    value: ${{ steps.deploy.outputs.url }}
+  dnslink:
+    description: DNSLink TXT record value for the deployed content.
+    value: ${{ steps.deploy.outputs.dnslink }}
+
+runs:
+  using: composite
+  steps:
+    - name: Mask the token
+      shell: bash
+      env:
+        MINPIN_TOKEN: ${{ inputs.token }}
+      run: echo "::add-mask::${MINPIN_TOKEN}"
+
+    - name: Install Kubo
+      shell: bash
+      env:
+        KUBO_VERSION: ${{ inputs.kubo-version }}
+      run: bash "${GITHUB_ACTION_PATH}/install-kubo.sh"
+
+    - name: Deploy
+      id: deploy
+      shell: bash
+      env:
+        MINPIN_TOKEN: ${{ inputs.token }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_API_URL: ${{ inputs.api-url }}
+        INPUT_IPNS_NAME: ${{ inputs.ipns-name }}
+      run: |
+        if [ -z "${INPUT_PATH}" ]; then
+          echo "::error::The path input is required: set it to the directory to deploy."
+          exit 1
+        fi
+        args=("${INPUT_PATH}" --api-url "${INPUT_API_URL}")
+        if [ -n "${INPUT_IPNS_NAME}" ]; then
+          args+=(--ipns-name "${INPUT_IPNS_NAME}")
+        fi
+        # The package uses only the standard library, so nothing is installed from PyPI.
+        # -I (isolated mode) ignores PYTHONPATH and leaves the working directory, which is the
+        # customer's workspace, off sys.path, so nothing there can shadow a module and see the token.
+        python3 -I -c 'import os, sys; sys.path.insert(0, os.path.abspath(sys.argv.pop(1))); from minpin_deploy.cli import main; sys.exit(main(sys.argv[1:]))' "${GITHUB_ACTION_PATH}/src" "${args[@]}"
