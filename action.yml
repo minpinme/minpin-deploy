@@ -15,9 +15,25 @@ inputs:
   api-url:
     description: Pinning API base URL.
     required: false
-    default: https://pinning.minpin.me/api/v1
+    default: https://pinning.minpin.me/api/v2
   ipns-name:
     description: Custodial IPNS name (k51...) to point at the new root. Leave empty to skip.
+    required: false
+    default: ""
+  name:
+    description: Name shown for the pin, up to 255 characters. Leave empty to send none.
+    required: false
+    default: ""
+  prune-prefix:
+    description: After a successful deploy, mark superseded deployments by adding the time to their pin names, and delete those marked at least prune-min-age-hours ago. Before the name is updated, that time is removed from pins that may be live. Only pins whose name starts with this text are renamed or deleted. Needs name, starting with the same text, and ipns-name. Leave empty to change nothing.
+    required: false
+    default: ""
+  prune-keep:
+    description: How many superseded deployments to keep. 1 when left empty. Used only with prune-prefix.
+    required: false
+    default: ""
+  prune-min-age-hours:
+    description: Keep a deployment marked superseded less than this many hours ago. Use at least the record lifetime of the IPNS name. 48 when left empty. Used only with prune-prefix.
     required: false
     default: ""
   kubo-version:
@@ -59,14 +75,31 @@ runs:
         INPUT_PATH: ${{ inputs.path }}
         INPUT_API_URL: ${{ inputs.api-url }}
         INPUT_IPNS_NAME: ${{ inputs.ipns-name }}
+        INPUT_NAME: ${{ inputs.name }}
+        INPUT_PRUNE_PREFIX: ${{ inputs.prune-prefix }}
+        INPUT_PRUNE_KEEP: ${{ inputs.prune-keep }}
+        INPUT_PRUNE_MIN_AGE_HOURS: ${{ inputs.prune-min-age-hours }}
       run: |
         if [ -z "${INPUT_PATH}" ]; then
           echo "::error::The path input is required: set it to the directory to deploy."
-          exit 1
+          exit 2
         fi
         args=("${INPUT_PATH}" --api-url "${INPUT_API_URL}")
         if [ -n "${INPUT_IPNS_NAME}" ]; then
           args+=(--ipns-name "${INPUT_IPNS_NAME}")
+        fi
+        if [ -n "${INPUT_NAME}" ]; then
+          # One word, so a name beginning with a hyphen is not read as an option.
+          args+=("--name=${INPUT_NAME}")
+        fi
+        if [ -n "${INPUT_PRUNE_PREFIX}" ]; then
+          args+=("--prune-prefix=${INPUT_PRUNE_PREFIX}")
+        fi
+        if [ -n "${INPUT_PRUNE_KEEP}" ]; then
+          args+=("--prune-keep=${INPUT_PRUNE_KEEP}")
+        fi
+        if [ -n "${INPUT_PRUNE_MIN_AGE_HOURS}" ]; then
+          args+=("--prune-min-age-hours=${INPUT_PRUNE_MIN_AGE_HOURS}")
         fi
         # The package uses only the standard library, so nothing is installed from PyPI.
         # -I (isolated mode) ignores PYTHONPATH and leaves the working directory, which is the

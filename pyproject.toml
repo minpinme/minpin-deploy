@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "minpin-deploy"
-version = "1.0.0"
+version = "1.1.0"
 description = "Build a CAR from a directory and deploy it to MinPin pinning"
 readme = "README.md"
 license = {text = "MIT"}

@@ -5,7 +5,17 @@ from pathlib import Path
 
 import pytest
 
-from conftest import ENTRY_ID, ENTRY_PATH, ROOT_CID, UPLOAD_ID, UPLOAD_PATH, Fake, batch, happy_upload
+from conftest import (
+    ENTRY_ID,
+    ENTRY_PATH,
+    ROOT_CID,
+    UPLOAD_ID,
+    UPLOAD_PATH,
+    VERSIONS,
+    Fake,
+    batch,
+    happy_upload,
+)
 from minpin_deploy import api
 from minpin_deploy.errors import (
     EXIT_AUTH,
@@ -40,21 +50,29 @@ def _upload(server: Fake, path: Path, waits: list[float] | None = None) -> dict[
 
 
 def _calls(server: Fake) -> list[tuple[str, str]]:
-    return [(seen.method, seen.path) for seen in server.seen]
+    """The calls made, each under the served version's mount, spelled as ``/api/v1`` for comparison."""
+    mount = f"/api/{server.version}/"
+    assert all(seen.path.startswith(mount) for seen in server.seen)
+    return [(seen.method, seen.path.replace(mount, "/api/v1/", 1)) for seen in server.seen]
 
 
 def _chunk(index: int) -> tuple[str, str]:
     return ("PUT", f"{ENTRY_PATH}/chunks/{index}")
 
 
+@pytest.mark.parametrize("api_version", VERSIONS)
 def test_upload_follows_the_chunked_protocol(tmp_path: Path, server: Fake) -> None:
     server.script += happy_upload(root_cid=ROOT_CID)
     status = _upload(server, _car(tmp_path))
     assert status["state"] == "recorded"
     assert status["root_cid"] == ROOT_CID
     assert _calls(server) == [
-        ("POST", "/api/v1/uploads"), _chunk(0), _chunk(1), _chunk(2),
-        ("POST", f"{ENTRY_PATH}/complete"), ("POST", f"{UPLOAD_PATH}/complete"),
+        ("POST", "/api/v1/uploads"),
+        _chunk(0),
+        _chunk(1),
+        _chunk(2),
+        ("POST", f"{ENTRY_PATH}/complete"),
+        ("POST", f"{UPLOAD_PATH}/complete"),
     ]
     create, *chunks, _, _ = server.seen
     assert json.loads(create.body) == {"kind": "car", "size": 9}
@@ -66,23 +84,62 @@ def test_upload_follows_the_chunked_protocol(tmp_path: Path, server: Fake) -> No
     assert chunks[0].headers["Content-Type"] == "application/octet-stream"
 
 
+@pytest.mark.parametrize("name", ["", None])
+def test_an_unset_name_leaves_the_create_body_alone(tmp_path: Path, server: Fake, name: str | None) -> None:
+    server.script += happy_upload()
+    extra = {} if name is None else {"name": name}
+    api.upload_car(server.url, "tok", _car(tmp_path), sleep=lambda s: None, **extra)
+    assert server.seen[0].body == b'{"kind": "car", "size": 9}'
+
+
+@pytest.mark.parametrize("name", ["www-v2026.12.23.2", "-leading", "n" * api.MAX_PIN_NAME_LENGTH, "caf\u00e9 site"])
+def test_a_name_is_sent_in_the_create_body(tmp_path: Path, server: Fake, name: str) -> None:
+    server.script += happy_upload()
+    api.upload_car(server.url, "tok", _car(tmp_path), sleep=lambda s: None, name=name)
+    assert json.loads(server.seen[0].body) == {"kind": "car", "size": 9, "name": name}
+
+
+@pytest.mark.parametrize("name", ["n" * 256, "a\nb", "a\tb", "a\x00b", "a\x7fb", "a\x85b"])
+def test_an_unusable_name_sends_no_request(tmp_path: Path, server: Fake, name: str) -> None:
+    with pytest.raises(DeployError) as refused:
+        api.upload_car(server.url, "tok", _car(tmp_path), sleep=lambda s: None, name=name)
+    assert refused.value.exit_code == EXIT_USAGE
+    assert server.seen == []
+
+
+def test_the_pin_name_limit_is_the_apis() -> None:
+    assert api.MAX_PIN_NAME_LENGTH == 255
+
+
 def test_upload_polls_until_the_batch_is_recorded(tmp_path: Path, server: Fake) -> None:
     *sent, _ = happy_upload()
-    server.script += [*sent, (200, {}, batch("sealed")), (200, {}, batch("adding")), (500, {}, b"{}"),
-                      (200, {}, batch("recorded"))]
+    server.script += [
+        *sent,
+        (200, {}, batch("sealed")),
+        (200, {}, batch("adding")),
+        (500, {}, b"{}"),
+        (200, {}, batch("recorded")),
+    ]
     waits: list[float] = []
     assert _upload(server, _car(tmp_path), waits)["state"] == "recorded"
     assert waits == [2.0, 4.0, 8.0]
     assert _calls(server)[-3:] == [("GET", UPLOAD_PATH)] * 3
 
 
-@pytest.mark.parametrize(("state", "extra", "text"), [
-    ("failed", {"error": "Not a CARv1 file."}, "could not pin the upload. Not a CARv1 file."),
-    ("failed", {"error": ""}, "could not pin the upload."),
-    ("abandoned", {}, "cancelled the upload before pinning it."),
-])
+@pytest.mark.parametrize(
+    ("state", "extra", "text"),
+    [
+        ("failed", {"error": "Not a CARv1 file."}, "could not pin the upload. Not a CARv1 file."),
+        ("failed", {"error": ""}, "could not pin the upload."),
+        ("abandoned", {}, "cancelled the upload before pinning it."),
+    ],
+)
 def test_a_batch_that_ends_unpinned_fails(
-    tmp_path: Path, server: Fake, state: str, extra: dict[str, str], text: str,
+    tmp_path: Path,
+    server: Fake,
+    state: str,
+    extra: dict[str, str],
+    text: str,
 ) -> None:
     *sent, _ = happy_upload()
     server.script += [*sent, (200, {}, batch(state, **extra))]
@@ -100,29 +157,48 @@ def test_the_wait_for_the_pin_is_bounded(tmp_path: Path, server: Fake, monkeypat
     with pytest.raises(DeployError) as raised:
         _upload(server, _car(tmp_path), waits)
     assert raised.value.exit_code == EXIT_SERVER
-    assert "not pinned within 2 minutes" in raised.value.message
+    assert "not pinned after about 2 minutes of polling" in raised.value.message
     assert waits == [2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0]
     assert server.script == []
 
 
-@pytest.mark.parametrize(("count", "text"), [
-    (0, "0 B"), (1023, "1023 B"), (1024, "1.0 KiB"), (5 * 1024**2, "5.0 MiB"), (3 * 1024**3 // 2, "1.5 GiB"),
-])
+@pytest.mark.parametrize(
+    ("count", "text"),
+    [
+        (0, "0 B"),
+        (1023, "1023 B"),
+        (1024, "1.0 KiB"),
+        (5 * 1024**2, "5.0 MiB"),
+        (3 * 1024**3 // 2, "1.5 GiB"),
+    ],
+)
 def test_binary_size(count: int, text: str) -> None:
     assert api.binary_size(count) == text
 
 
-@pytest.mark.parametrize(("status", "code"), [
-    (400, EXIT_REJECTED), (401, EXIT_AUTH), (403, EXIT_AUTH), (404, EXIT_REJECTED), (409, EXIT_REJECTED),
-    (413, EXIT_TOO_LARGE), (502, EXIT_SERVER), (500, EXIT_SERVER), (507, EXIT_BUSY), (302, EXIT_SERVER),
-])
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (400, EXIT_REJECTED),
+        (401, EXIT_AUTH),
+        (403, EXIT_AUTH),
+        (404, EXIT_REJECTED),
+        (409, EXIT_REJECTED),
+        (413, EXIT_TOO_LARGE),
+        (502, EXIT_SERVER),
+        (500, EXIT_SERVER),
+        (507, EXIT_BUSY),
+        (302, EXIT_SERVER),
+    ],
+)
 def test_create_refusals(tmp_path: Path, server: Fake, status: int, code: int) -> None:
     server.script.append((status, {}, _failure("SOME_REASON", "more detail")))
     with pytest.raises(DeployError) as raised:
         _upload(server, _car(tmp_path))
     assert raised.value.exit_code == code
     assert f"[HTTP {status}]" in raised.value.message
-    assert "SOME_REASON more detail" in raised.value.message
+    assert "more detail" in raised.value.message
+    assert "SOME_REASON" not in raised.value.message
     assert len(server.seen) == 1
 
 
@@ -149,7 +225,7 @@ def test_unknown_status_says_so(tmp_path: Path, server: Fake) -> None:
     assert "Unexpected answer" in raised.value.message
 
 
-@pytest.mark.parametrize("body", [b"[]", b'{"error": 3}', b'{"error": {}}'])
+@pytest.mark.parametrize("body", [b"[]", b"{}", b'{"error": 3}', b'{"error": {}}', b'{"detail": "d"}'])
 def test_failure_text_ignores_other_shapes(body: bytes) -> None:
     assert api._failure_text(api.Response(400, {}, body)) == ""
 
@@ -184,22 +260,31 @@ def test_create_retries_give_up(tmp_path: Path, server: Fake, status: int, code:
     assert len(waits) == api.MAX_ATTEMPTS - 1
 
 
-@pytest.mark.parametrize("body", [
-    b"<html>", b"[1]", b"{}",
-    json.dumps({"id": UPLOAD_ID, "chunk_size": 4, "entries": []}).encode(),
-    json.dumps({"id": UPLOAD_ID, "chunk_size": 4, "entries": [{"id": ENTRY_ID}]}).encode(),
-    json.dumps({"id": UPLOAD_ID, "chunk_size": 4, "entries": None}).encode(),
-    json.dumps({"id": 7, "chunk_size": 4, "entries": [{"id": ENTRY_ID, "chunk_count": 3}]}).encode(),
-    json.dumps({"id": UPLOAD_ID, "chunk_size": 0, "entries": [{"id": ENTRY_ID, "chunk_count": 3}]}).encode(),
-    json.dumps({"id": UPLOAD_ID, "chunk_size": "4", "entries": [{"id": ENTRY_ID, "chunk_count": 3}]}).encode(),
-    batch(chunk_size=4, size=20),
-])
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"<html>",
+        b"[1]",
+        b"{}",
+        json.dumps({"id": UPLOAD_ID, "chunk_size": 4, "entries": []}).encode(),
+        json.dumps({"id": UPLOAD_ID, "chunk_size": 4, "entries": [{"id": ENTRY_ID}]}).encode(),
+        json.dumps({"id": UPLOAD_ID, "chunk_size": 4, "entries": None}).encode(),
+        json.dumps({"id": 7, "chunk_size": 4, "entries": [{"id": ENTRY_ID, "chunk_count": 3}]}).encode(),
+        json.dumps({"id": UPLOAD_ID, "chunk_size": 0, "entries": [{"id": ENTRY_ID, "chunk_count": 3}]}).encode(),
+        json.dumps({"id": UPLOAD_ID, "chunk_size": "4", "entries": [{"id": ENTRY_ID, "chunk_count": 3}]}).encode(),
+        json.dumps({"id": UPLOAD_ID, "chunk_size": 4, "entries": [{"id": ENTRY_ID, "chunk_count": 3.0}]}).encode(),
+        json.dumps({"id": UPLOAD_ID, "chunk_size": True, "entries": [{"id": ENTRY_ID, "chunk_count": 9}]}).encode(),
+        json.dumps({"id": UPLOAD_ID, "chunk_size": 9, "entries": [{"id": ENTRY_ID, "chunk_count": True}]}).encode(),
+        batch(chunk_size=4, size=20),
+    ],
+)
 def test_an_unusable_plan_is_an_error(tmp_path: Path, server: Fake, body: bytes) -> None:
     server.script.append((201, {}, body))
     with pytest.raises(DeployError) as raised:
         _upload(server, _car(tmp_path))
     assert raised.value.exit_code == EXIT_SERVER
-    assert len(server.seen) == 1
+    assert {method for method, _ in _calls(server)} <= {"POST", "DELETE"}
+    assert len(server.seen) <= 2
 
 
 def test_ids_are_quoted_into_the_path(tmp_path: Path, server: Fake) -> None:
@@ -207,8 +292,10 @@ def test_ids_are_quoted_into_the_path(tmp_path: Path, server: Fake) -> None:
     server.script += [(201, {}, plan), (409, {}, _failure("ERROR")), (204, {}, b"")]
     with pytest.raises(DeployError):
         _upload(server, _car(tmp_path))
-    assert _calls(server)[1:] == [("PUT", "/api/v1/uploads/a%2F..%2Fb/entries/c%3Fd/chunks/0"),
-                                  ("DELETE", "/api/v1/uploads/a%2F..%2Fb")]
+    assert _calls(server)[1:] == [
+        ("PUT", "/api/v1/uploads/a%2F..%2Fb/entries/c%3Fd/chunks/0"),
+        ("DELETE", "/api/v1/uploads/a%2F..%2Fb"),
+    ]
 
 
 def test_a_passing_chunk_failure_is_sent_again(tmp_path: Path, server: Fake) -> None:
@@ -230,14 +317,19 @@ def test_a_chunk_the_server_already_holds_is_not_sent_again(tmp_path: Path, serv
     assert _calls(server)[1:4] == [_chunk(0), ("GET", UPLOAD_PATH), _chunk(1)]
 
 
-@pytest.mark.parametrize("status_answer", [
-    (500, {}, b"{}"),
-    (200, {}, b"{}"),
-    (200, {}, json.dumps({"entries": "x"}).encode()),
-    (200, {}, json.dumps({"entries": [3, {"id": "other", "received": [0]}, {"id": ENTRY_ID}]}).encode()),
-])
+@pytest.mark.parametrize(
+    "status_answer",
+    [
+        (500, {}, b"{}"),
+        (200, {}, b"{}"),
+        (200, {}, json.dumps({"entries": "x"}).encode()),
+        (200, {}, json.dumps({"entries": [3, {"id": "other", "received": [0]}, {"id": ENTRY_ID}]}).encode()),
+    ],
+)
 def test_an_unhelpful_status_means_send_again(
-    tmp_path: Path, server: Fake, status_answer: tuple[int, dict[str, str], bytes],
+    tmp_path: Path,
+    server: Fake,
+    status_answer: tuple[int, dict[str, str], bytes],
 ) -> None:
     create, first, *rest = happy_upload()
     server.script += [create, (429, {}, b"{}"), status_answer, first, *rest]
@@ -268,8 +360,9 @@ def test_chunk_retries_give_up_and_cancel(tmp_path: Path, server: Fake) -> None:
     assert _calls(server)[-1] == ("DELETE", UPLOAD_PATH)
 
 
-@pytest.mark.parametrize(("status", "code"), [(507, EXIT_BUSY), (409, EXIT_REJECTED), (410, EXIT_REJECTED),
-                                              (400, EXIT_REJECTED)])
+@pytest.mark.parametrize(
+    ("status", "code"), [(507, EXIT_BUSY), (409, EXIT_REJECTED), (410, EXIT_REJECTED), (400, EXIT_REJECTED)]
+)
 def test_a_final_chunk_refusal_cancels(tmp_path: Path, server: Fake, status: int, code: int) -> None:
     create, *_ = happy_upload()
     server.script += [create, (status, {}, _failure("ERROR", "why")), (204, {}, b"")]
@@ -315,7 +408,9 @@ def test_dropped_chunks_give_up(tmp_path: Path, server: Fake, monkeypatch: pytes
 
 
 def test_a_local_failure_while_sending_is_not_retried(
-    tmp_path: Path, server: Fake, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    server: Fake,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _drop_puts(monkeypatch, 1, code=EXIT_BUILD)
     create, *_ = happy_upload()
@@ -341,17 +436,26 @@ def _incomplete(missing: object) -> bytes:
     return json.dumps({"error": {"reason": "UPLOAD_INCOMPLETE", "details": "1 chunks", "missing": missing}}).encode()
 
 
+@pytest.mark.parametrize("api_version", VERSIONS)
 def test_chunks_the_server_reports_missing_are_resent(tmp_path: Path, server: Fake) -> None:
     create, c0, c1, c2, done, seal = happy_upload()
-    server.script += [create, c0, c1, c2, (409, {}, _incomplete([1, 99])), c1, done, seal]
+    missing = server.refusal("UPLOAD_INCOMPLETE", "1 chunks", missing=[1, 99])
+    server.script += [create, c0, c1, c2, (409, {}, missing), c1, done, seal]
     _upload(server, _car(tmp_path))
     assert _calls(server)[4:7] == [("POST", f"{ENTRY_PATH}/complete"), _chunk(1), ("POST", f"{ENTRY_PATH}/complete")]
     assert server.seen[5].body == b"byte"
 
 
-@pytest.mark.parametrize("body", [
-    _incomplete([]), _incomplete("1"), _incomplete([7]), b"not json", _failure("ERROR", "no longer accepts"),
-])
+@pytest.mark.parametrize(
+    "body",
+    [
+        _incomplete([]),
+        _incomplete("1"),
+        _incomplete([7]),
+        b"not json",
+        _failure("ERROR", "no longer accepts"),
+    ],
+)
 def test_an_entry_complete_conflict_without_missing_chunks_fails(tmp_path: Path, server: Fake, body: bytes) -> None:
     create, c0, c1, c2, *_ = happy_upload()
     server.script += [create, c0, c1, c2, (409, {}, body), (204, {}, b"")]
@@ -369,6 +473,228 @@ def test_a_refused_seal_cancels(tmp_path: Path, server: Fake) -> None:
     assert raised.value.exit_code == EXIT_REJECTED
     assert "expired" in raised.value.message
     assert _calls(server)[-1] == ("DELETE", UPLOAD_PATH)
+
+
+def _drop_method(monkeypatch: pytest.MonkeyPatch, method: str, path: str, drops: int) -> list[int]:
+    """Make the first *drops* requests of *method* to *path* fail without an answer."""
+
+    real = api._send
+    dropped: list[int] = []
+
+    def send(request: api.Request) -> api.Response:
+        if request.method == method and request.url.endswith(path) and len(dropped) < drops:
+            dropped.append(1)
+            raise DeployError("Could not reach the pinning API: reset", EXIT_NETWORK)
+        return real(request)
+
+    monkeypatch.setattr(api, "_send", send)
+    return dropped
+
+
+def test_a_lost_seal_answer_is_sent_again(tmp_path: Path, server: Fake, monkeypatch: pytest.MonkeyPatch) -> None:
+    dropped = _drop_method(monkeypatch, "POST", f"{UPLOAD_PATH}/complete", 1)
+    server.script += happy_upload()
+    waits: list[float] = []
+    assert _upload(server, _car(tmp_path), waits)["state"] == "recorded"
+    assert len(dropped) == 1
+    assert waits == [2.0]
+    assert ("DELETE", UPLOAD_PATH) not in _calls(server)
+
+
+def test_a_lost_entry_complete_answer_is_sent_again(
+    tmp_path: Path, server: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dropped = _drop_method(monkeypatch, "POST", f"{ENTRY_PATH}/complete", 1)
+    server.script += happy_upload()
+    assert _upload(server, _car(tmp_path))["state"] == "recorded"
+    assert len(dropped) == 1
+
+
+def test_a_seal_that_never_answers_is_resent_on_open_and_never_cancels(
+    tmp_path: Path, server: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dropped = _drop_method(monkeypatch, "POST", f"{UPLOAD_PATH}/complete", 99)
+    *sent, _ = happy_upload()
+    server.script += [*sent, (200, {}, batch("open")), (204, {}, b"")]
+    with pytest.raises(DeployError) as raised:
+        _upload(server, _car(tmp_path))
+    assert raised.value.exit_code == EXIT_NETWORK
+    assert UPLOAD_ID in raised.value.message
+    assert "not cancelled" in raised.value.message
+    assert len(dropped) == 2 * api.CHUNK_ATTEMPTS
+    assert _calls(server)[-1] == ("GET", UPLOAD_PATH)
+    assert ("DELETE", UPLOAD_PATH) not in _calls(server)
+
+
+def test_a_lost_seal_on_an_open_batch_is_sealed_again(
+    tmp_path: Path, server: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _drop_method(monkeypatch, "POST", f"{UPLOAD_PATH}/complete", api.CHUNK_ATTEMPTS)
+    *sent, _ = happy_upload()
+    server.script += [*sent, (200, {}, batch("open")), (200, {}, batch("sealed")), (200, {}, batch("recorded"))]
+    assert _upload(server, _car(tmp_path))["state"] == "recorded"
+    assert _calls(server)[-3:] == [("GET", UPLOAD_PATH), ("POST", f"{UPLOAD_PATH}/complete"), ("GET", UPLOAD_PATH)]
+    assert ("DELETE", UPLOAD_PATH) not in _calls(server)
+
+
+def test_a_refused_second_seal_is_reported_without_a_cancel(
+    tmp_path: Path, server: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _drop_method(monkeypatch, "POST", f"{UPLOAD_PATH}/complete", api.CHUNK_ATTEMPTS)
+    *sent, _ = happy_upload()
+    server.script += [*sent, (200, {}, batch("open")), (410, {}, _failure("ERROR", "expired")), (204, {}, b"")]
+    with pytest.raises(DeployError) as raised:
+        _upload(server, _car(tmp_path))
+    assert raised.value.exit_code == EXIT_REJECTED
+    assert "expired" in raised.value.message
+    assert ("DELETE", UPLOAD_PATH) not in _calls(server)
+
+
+@pytest.mark.parametrize(
+    "status",
+    [(500, {}, b"{}"), (404, {}, b"{}"), (200, {}, b"not json"), (200, {}, batch("mystery"))],
+)
+def test_a_lost_seal_with_an_unknown_state_never_cancels(
+    tmp_path: Path, server: Fake, monkeypatch: pytest.MonkeyPatch, status: tuple[int, dict[str, str], bytes]
+) -> None:
+    _drop_method(monkeypatch, "POST", f"{UPLOAD_PATH}/complete", 99)
+    *sent, _ = happy_upload()
+    server.script += [*sent, status, (204, {}, b"")]
+    with pytest.raises(DeployError) as raised:
+        _upload(server, _car(tmp_path))
+    assert raised.value.exit_code == EXIT_NETWORK
+    assert UPLOAD_ID in raised.value.message
+    assert "check the dashboard" in raised.value.message.lower()
+    assert _calls(server)[-1] == ("GET", UPLOAD_PATH)
+    assert ("DELETE", UPLOAD_PATH) not in _calls(server)
+
+
+def test_a_lost_seal_with_an_unreachable_status_never_cancels(
+    tmp_path: Path, server: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = api._send
+
+    def send(request: api.Request) -> api.Response:
+        if request.method == "GET" or (request.method == "POST" and request.url.endswith(f"{UPLOAD_PATH}/complete")):
+            raise DeployError("Could not reach the pinning API: reset", EXIT_NETWORK)
+        return real(request)
+
+    monkeypatch.setattr(api, "_send", send)
+    *sent, _ = happy_upload()
+    server.script += [*sent, (204, {}, b"")]
+    with pytest.raises(DeployError) as raised:
+        _upload(server, _car(tmp_path))
+    assert raised.value.exit_code == EXIT_NETWORK
+    assert UPLOAD_ID in raised.value.message
+    assert ("DELETE", UPLOAD_PATH) not in _calls(server)
+
+
+def test_a_lost_seal_on_a_failed_batch_reports_the_failure(
+    tmp_path: Path, server: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _drop_method(monkeypatch, "POST", f"{UPLOAD_PATH}/complete", 99)
+    *sent, _ = happy_upload()
+    server.script += [*sent, (200, {}, batch("failed", error="Not a CARv1 file.")), (204, {}, b"")]
+    with pytest.raises(DeployError) as raised:
+        _upload(server, _car(tmp_path))
+    assert raised.value.exit_code == EXIT_SERVER
+    assert raised.value.message.endswith("Not a CARv1 file.")
+    assert ("DELETE", UPLOAD_PATH) not in _calls(server)
+
+
+@pytest.mark.parametrize("refusal", [401, 403, 409, 410])
+def test_a_seal_refused_after_a_lost_attempt_never_cancels(
+    tmp_path: Path, server: Fake, monkeypatch: pytest.MonkeyPatch, refusal: int
+) -> None:
+    _drop_method(monkeypatch, "POST", f"{UPLOAD_PATH}/complete", 1)
+    *sent, _ = happy_upload()
+    server.script += [*sent, (refusal, {}, b"{}"), (200, {}, batch("sealed")), (200, {}, batch("recorded"))]
+    assert _upload(server, _car(tmp_path))["state"] == "recorded"
+    assert ("DELETE", UPLOAD_PATH) not in _calls(server)
+
+
+def test_a_seal_refused_after_a_busy_answer_never_cancels(tmp_path: Path, server: Fake) -> None:
+    *sent, _ = happy_upload()
+    server.script += [*sent, (503, {}, b"{}"), (401, {}, b"{}"), (401, {}, b"{}"), (204, {}, b"")]
+    with pytest.raises(DeployError) as raised:
+        _upload(server, _car(tmp_path))
+    assert raised.value.exit_code == EXIT_NETWORK
+    assert "not cancelled" in raised.value.message
+    assert "MINPIN_TOKEN" in raised.value.message
+    assert ("DELETE", UPLOAD_PATH) not in _calls(server)
+
+
+def test_a_second_seal_refused_for_its_token_is_reported_as_unknown(
+    tmp_path: Path, server: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _drop_method(monkeypatch, "POST", f"{UPLOAD_PATH}/complete", api.CHUNK_ATTEMPTS)
+    *sent, _ = happy_upload()
+    server.script += [*sent, (200, {}, batch("open")), (401, {}, b"{}"), (204, {}, b"")]
+    with pytest.raises(DeployError) as raised:
+        _upload(server, _car(tmp_path))
+    assert raised.value.exit_code == EXIT_NETWORK
+    assert "not cancelled" in raised.value.message
+    assert ("DELETE", UPLOAD_PATH) not in _calls(server)
+
+
+@pytest.mark.parametrize("state", ["sealed", "adding", "recorded"])
+def test_a_batch_sealed_despite_a_failed_seal_is_waited_on(
+    tmp_path: Path, server: Fake, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    _drop_method(monkeypatch, "POST", f"{UPLOAD_PATH}/complete", 99)
+    *sent, _ = happy_upload()
+    server.script += [*sent, (200, {}, batch(state)), (200, {}, batch("recorded"))]
+    assert _upload(server, _car(tmp_path))["state"] == "recorded"
+    assert ("DELETE", UPLOAD_PATH) not in _calls(server)
+
+
+def test_a_plainly_refused_seal_cancels_without_asking_the_state(tmp_path: Path, server: Fake) -> None:
+    *sent, _ = happy_upload()
+    server.script += [*sent, (410, {}, _failure("ERROR", "expired")), (200, {}, batch("open")), (204, {}, b"")]
+    with pytest.raises(DeployError) as raised:
+        _upload(server, _car(tmp_path))
+    assert "expired" in raised.value.message
+    assert _calls(server)[-2:] == [("POST", f"{UPLOAD_PATH}/complete"), ("DELETE", UPLOAD_PATH)]
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [None, [], [{"id": ENTRY_ID}], [{"chunk_count": 3}], "x"],
+)
+def test_a_plan_with_a_good_id_and_bad_entries_cancels_the_batch(tmp_path: Path, server: Fake, entries: object) -> None:
+    plan = json.dumps({"id": UPLOAD_ID, "chunk_size": 4, "entries": entries}).encode()
+    server.script += [(201, {}, plan), (204, {}, b"")]
+    with pytest.raises(DeployError) as raised:
+        _upload(server, _car(tmp_path))
+    assert "cannot follow" in raised.value.message
+    assert _calls(server) == [("POST", "/api/v1/uploads"), ("DELETE", UPLOAD_PATH)]
+
+
+def test_a_refused_plan_cancels_the_batch_it_opened(tmp_path: Path, server: Fake) -> None:
+    plan = json.dumps({"id": UPLOAD_ID, "chunk_size": 0, "entries": [{"id": ENTRY_ID, "chunk_count": 3}]}).encode()
+    server.script += [(201, {}, plan), (204, {}, b"")]
+    with pytest.raises(DeployError) as raised:
+        _upload(server, _car(tmp_path))
+    assert raised.value.exit_code == EXIT_SERVER
+    assert _calls(server) == [("POST", "/api/v1/uploads"), ("DELETE", UPLOAD_PATH)]
+
+
+def test_a_refused_plan_without_an_id_sends_no_cancel(tmp_path: Path, server: Fake) -> None:
+    server.script.append((201, {}, b"{}"))
+    with pytest.raises(DeployError):
+        _upload(server, _car(tmp_path))
+    assert _calls(server) == [("POST", "/api/v1/uploads")]
+
+
+def test_a_failed_plan_cancel_keeps_the_plan_error(
+    tmp_path: Path, server: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _drop_method(monkeypatch, "DELETE", UPLOAD_PATH, 1)
+    plan = json.dumps({"id": UPLOAD_ID, "chunk_size": 0, "entries": [{"id": ENTRY_ID, "chunk_count": 3}]}).encode()
+    server.script.append((201, {}, plan))
+    with pytest.raises(DeployError) as raised:
+        _upload(server, _car(tmp_path))
+    assert "cannot follow" in raised.value.message
 
 
 def test_a_failed_cancel_keeps_the_first_error(tmp_path: Path, server: Fake) -> None:
@@ -433,8 +759,9 @@ def test_an_early_answer_while_sending_a_chunk_is_read(tmp_path: Path, status: i
     big = tmp_path / "big.car"
     big.write_bytes(b"x" * size)
     listener, port = _early_answer_server(status)
-    request = api.Request("PUT", f"http://127.0.0.1:{port}/api/v1/x", {"Content-Length": str(size)},
-                          api._chunk_body(big, 0, size))
+    request = api.Request(
+        "PUT", f"http://127.0.0.1:{port}/api/v1/x", {"Content-Length": str(size)}, api._chunk_body(big, 0, size)
+    )
     with listener:
         response = api._send(request)
     assert response.status == status
@@ -459,20 +786,23 @@ def test_a_protocol_error_is_a_network_error(tmp_path: Path) -> None:
     assert raised.value.exit_code == EXIT_NETWORK
 
 
-@pytest.mark.parametrize(("url", "ok"), [
-    ("https://pinning.minpin.me/api/v1", True),
-    ("https://pinning.minpin.me/api/v1/", True),
-    ("http://127.0.0.1:8080/api/v1", True),
-    ("http://localhost/api/v1", True),
-    ("http://pinning.minpin.me/api/v1", False),
-    ("ftp://pinning.minpin.me", False),
-    ("https:///nohost", False),
-    ("pinning.minpin.me", False),
-    ("https://pinning.minpin.me:abc/api/v1", False),
-    ("https://pinning.minpin.me:99999/api/v1", False),
-    ("http://127.0.0.1:port/api/v1", False),
-    ("https://pinning.minpin.me:8443/api/v1", True),
-])
+@pytest.mark.parametrize(
+    ("url", "ok"),
+    [
+        ("https://pinning.minpin.me/api/v1", True),
+        ("https://pinning.minpin.me/api/v1/", True),
+        ("http://127.0.0.1:8080/api/v1", True),
+        ("http://localhost/api/v1", True),
+        ("http://pinning.minpin.me/api/v1", False),
+        ("ftp://pinning.minpin.me", False),
+        ("https:///nohost", False),
+        ("pinning.minpin.me", False),
+        ("https://pinning.minpin.me:abc/api/v1", False),
+        ("https://pinning.minpin.me:99999/api/v1", False),
+        ("http://127.0.0.1:port/api/v1", False),
+        ("https://pinning.minpin.me:8443/api/v1", True),
+    ],
+)
 def test_api_url_check(url: str, ok: bool) -> None:
     if ok:
         assert api.check_api_url(url) == url.rstrip("/")
@@ -482,11 +812,12 @@ def test_api_url_check(url: str, ok: bool) -> None:
         assert raised.value.exit_code == EXIT_USAGE
 
 
+@pytest.mark.parametrize("api_version", VERSIONS)
 def test_set_name_value(server: Fake) -> None:
     server.script.append((200, {}, b"{}"))
     api.set_name_value(server.url, "tok", NAME, ROOT_CID, sleep=lambda s: None)
     (seen,) = server.seen
-    assert (seen.method, seen.path) == ("PUT", f"/api/v1/names/{NAME}/value")
+    assert (seen.method, seen.path) == ("PUT", f"/api/{server.version}/names/{NAME}/value")
     assert json.loads(seen.body) == {"value": f"/ipfs/{ROOT_CID}"}
     assert seen.headers["Content-Type"] == "application/json"
     assert seen.headers["Authorization"] == "Bearer tok"
@@ -500,9 +831,15 @@ def test_set_name_value_validates_the_name(server: Fake, name: str) -> None:
     assert server.seen == []
 
 
-@pytest.mark.parametrize(("status", "code"), [
-    (404, EXIT_REJECTED), (409, EXIT_REJECTED), (403, EXIT_AUTH), (400, EXIT_REJECTED),
-])
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (404, EXIT_REJECTED),
+        (409, EXIT_REJECTED),
+        (403, EXIT_AUTH),
+        (400, EXIT_REJECTED),
+    ],
+)
 def test_set_name_value_refusals(server: Fake, status: int, code: int) -> None:
     server.script.append((status, {}, _failure("NAME_DELEGATED")))
     with pytest.raises(DeployError) as raised:
@@ -517,6 +854,23 @@ def test_name_refusals_do_not_use_the_upload_wording(server: Fake) -> None:
         api.set_name_value(server.url, "tok", NAME, ROOT_CID, sleep=lambda s: None)
     assert "CARv1" not in raised.value.message
     assert "name" in raised.value.message
+
+
+@pytest.mark.parametrize("api_version", VERSIONS)
+def test_a_paid_plan_refusal_is_not_a_token_problem(server: Fake) -> None:
+    server.script.append((403, {}, server.refusal("PAID_PLAN_REQUIRED", "IPNS names need a paid plan")))
+    with pytest.raises(DeployError) as raised:
+        api.set_name_value(server.url, "tok", NAME, ROOT_CID, sleep=lambda s: None)
+    assert raised.value.exit_code == EXIT_REJECTED
+    assert "paid" in raised.value.message
+    assert "pinning:write" not in raised.value.message
+
+
+def test_a_403_without_the_documented_shape_is_a_token_problem(server: Fake) -> None:
+    server.script.append((403, {}, b"nope"))
+    with pytest.raises(DeployError) as raised:
+        api.set_name_value(server.url, "tok", NAME, ROOT_CID, sleep=lambda s: None)
+    assert raised.value.exit_code == EXIT_AUTH
 
 
 class _Recorder:
@@ -537,14 +891,19 @@ class _Recorder:
         pass
 
 
-@pytest.mark.parametrize(("url", "kind"), [
-    ("https://pinning.minpin.me/api/v1/x", "https"),
-    ("http://127.0.0.1:8080/api/v1/x", "http"),
-    ("http://localhost/api/v1/x", "http"),
-    ("http://[::1]:8080/api/v1/x", "http"),
-])
+@pytest.mark.parametrize(
+    ("url", "kind"),
+    [
+        ("https://pinning.minpin.me/api/v1/x", "https"),
+        ("http://127.0.0.1:8080/api/v1/x", "http"),
+        ("http://localhost/api/v1/x", "http"),
+        ("http://[::1]:8080/api/v1/x", "http"),
+    ],
+)
 def test_https_is_verified_and_http_is_loopback_only(
-    monkeypatch: pytest.MonkeyPatch, url: str, kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+    kind: str,
 ) -> None:
     built: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
     monkeypatch.setattr(api.http.client, "HTTPSConnection", _Recorder("https", built))
@@ -571,3 +930,34 @@ def test_the_default_https_context_verifies() -> None:
     context = conn._context  # type: ignore[attr-defined]
     assert context.verify_mode == ssl.CERT_REQUIRED
     assert context.check_hostname is True
+
+
+@pytest.mark.parametrize("api_version", VERSIONS)
+@pytest.mark.parametrize("value", [None, f"/ipfs/{ROOT_CID}"])
+def test_get_name_value(server: Fake, value: str | None) -> None:
+    server.script.append((200, {}, json.dumps({"name": NAME, "value": value}).encode()))
+    assert api.get_name_value(server.url, "tok", NAME, sleep=lambda s: None) == value
+    assert [seen.path for seen in server.seen] == [f"/api/{server.version}/names/{NAME}"]
+
+
+@pytest.mark.parametrize(
+    ("status", "v1", "v2"),
+    [
+        (403, ("PAID_PLAN_REQUIRED", "Upgrade."), ("paid_plan_required", "Upgrade.")),
+        (409, ("INSUFFICIENT_FUNDS", "Over."), ("insufficient_funds", "Over.")),
+        (404, ("ERROR", "No such upload."), ("upload_not_found", "No such upload.")),
+        (400, ("ERROR", "Bad size."), ("invalid_size", "Bad size.")),
+        (401, ("UNAUTHORIZED", ""), ("unauthorized", "")),
+    ],
+)
+def test_both_versions_give_the_same_message_and_exit_code(
+    status: int, v1: tuple[str, str], v2: tuple[str, str]
+) -> None:
+    bodies = [_failure(*v1), json.dumps({"error": v2[0], "detail": v2[1], "status": status}).encode()]
+    raised = []
+    for body in bodies:
+        with pytest.raises(DeployError) as error:
+            api._raise_for(api.Response(status, {}, body))
+        raised.append((error.value.message, error.value.exit_code))
+    assert raised[0] == raised[1]
+    assert (v1[1] or v1[0]) in raised[0][0]

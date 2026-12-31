@@ -43,9 +43,16 @@ def _run(ipfs: str, args: list[str], env: dict[str, str], stdout: int = subproce
     """Run one ipfs command and return its standard output, or raise ``DeployError``."""
 
     try:
+        # argv is a list run without a shell, and this module builds the arguments.
+        # nosemgrep: dangerous-subprocess-use-audit
         done = subprocess.run(  # nosec B603
-            [ipfs, *args], env=env, stdout=stdout, stderr=subprocess.PIPE,
-            text=True, timeout=_TIMEOUT_SECONDS, check=False,
+            [ipfs, *args],
+            env=env,
+            stdout=stdout,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=_TIMEOUT_SECONDS,
+            check=False,
         )
     except FileNotFoundError:
         raise DeployError(f"Cannot find the ipfs program ({ipfs}). Install Kubo or set --ipfs-bin.", EXIT_BUILD)

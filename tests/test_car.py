@@ -47,7 +47,10 @@ def test_build_reports_a_missing_ipfs(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("step", ["init", "add", "dag"])
 def test_build_reports_an_ipfs_failure(
-    tmp_path: Path, fake_ipfs: Path, monkeypatch: pytest.MonkeyPatch, step: str,
+    tmp_path: Path,
+    fake_ipfs: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
 ) -> None:
     monkeypatch.setenv("FAKE_FAIL", step)
     with pytest.raises(DeployError) as raised:
@@ -72,7 +75,9 @@ def test_build_rejects_a_non_cid_root(tmp_path: Path, fake_ipfs: Path, monkeypat
 
 
 def test_build_does_not_refuse_a_car_over_100_million_bytes(
-    tmp_path: Path, fake_ipfs: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fake_ipfs: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     real_stat = Path.stat
 

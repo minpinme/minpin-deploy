@@ -5,13 +5,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from minpin_deploy.api import DEFAULT_API_URL
+
 ROOT = Path(__file__).resolve().parent.parent
 ACTION = (ROOT / "action.yml").read_text()
 INSTALLER = (ROOT / "install-kubo.sh").read_text()
 
 
 def test_action_declares_its_inputs_and_outputs() -> None:
-    for name in ("path", "token", "api-url", "ipns-name", "kubo-version", "cid", "url", "dnslink"):
+    inputs = ("path", "token", "api-url", "ipns-name", "name", "kubo-version")
+    pruning = ("prune-prefix", "prune-keep", "prune-min-age-hours")
+    for name in (*inputs, *pruning, "cid", "url", "dnslink"):
         assert re.search(rf"^  {name}:$", ACTION, re.MULTILINE), name
     assert "using: composite" in ACTION
 
@@ -60,15 +66,20 @@ def test_installer_default_version_is_pinned() -> None:
 
 def test_installer_refuses_an_unpinned_version() -> None:
     done = subprocess.run(
-        ["bash", str(ROOT / "install-kubo.sh")], env={"KUBO_VERSION": "0.0.1", "PATH": "/usr/bin:/bin"},
-        capture_output=True, text=True, check=False,
+        ["bash", str(ROOT / "install-kubo.sh")],
+        env={"KUBO_VERSION": "0.0.1", "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert done.returncode == 1
     assert "no pinned checksum" in done.stderr
 
 
 def _run_installer_with_stub_curl(
-    tmp_path: Path, github_ok: bool, dist_ok: bool,
+    tmp_path: Path,
+    github_ok: bool,
+    dist_ok: bool,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """Run the installer with a `curl` stub that records URLs and writes a bogus tarball."""
     stubs = tmp_path / "stubs"
@@ -78,21 +89,23 @@ def _run_installer_with_stub_curl(
     stub.write_text(
         "#!/usr/bin/env bash\n"
         'out=""; url=""\n'
-        'while [ $# -gt 0 ]; do\n'
+        "while [ $# -gt 0 ]; do\n"
         '  case "$1" in --output) out="$2"; shift ;; https://*) url="$1" ;; esac\n'
         "  shift\n"
         "done\n"
         f'echo "$url" >> "{calls}"\n'
         'case "$url" in\n'
-        f'  https://github.com/*) {"echo not-a-kubo > \"$out\"" if github_ok else "exit 28"} ;;\n'
-        f'  https://dist.ipfs.tech/*) {"echo not-a-kubo > \"$out\"" if dist_ok else "exit 28"} ;;\n'
+        f"  https://github.com/*) {'echo not-a-kubo > "$out"' if github_ok else 'exit 28'} ;;\n"
+        f"  https://dist.ipfs.tech/*) {'echo not-a-kubo > "$out"' if dist_ok else 'exit 28'} ;;\n"
         "esac\n"
     )
     stub.chmod(0o755)
     done = subprocess.run(
         ["bash", str(ROOT / "install-kubo.sh")],
         env={"KUBO_VERSION": "0.43.2", "PATH": f"{stubs}:/usr/bin:/bin", "TMPDIR": str(tmp_path)},
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     seen = calls.read_text().split() if calls.exists() else []
     return done, seen
@@ -150,7 +163,12 @@ def _run_deploy(tmp_path: Path, workspace: Path, path_input: str) -> subprocess.
         "PYTHONPATH": str(workspace),  # must be ignored too
     }
     return subprocess.run(
-        ["bash", "-c", _deploy_script()], cwd=workspace, env=env, capture_output=True, text=True, check=False,
+        ["bash", "-c", _deploy_script()],
+        cwd=workspace,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
 
@@ -168,6 +186,70 @@ def test_a_workspace_module_cannot_shadow_the_standard_library(tmp_path: Path) -
 
 def test_an_empty_path_input_is_refused_before_python_runs(tmp_path: Path) -> None:
     done = _run_deploy(tmp_path, tmp_path, "")
-    assert done.returncode == 1
+    assert done.returncode == 2
     assert "::error::" in done.stdout
     assert "minpin-deploy" not in done.stderr
+
+
+def _tool_arguments(tmp_path: Path, **inputs: str) -> list[str]:
+    """The arguments the Deploy step gives the tool after the directory and the API URL."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "python3"
+    stub.write_text("#!/usr/bin/env bash\nprintf '%s\\0' \"$@\"\n")
+    stub.chmod(0o755)
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "GITHUB_ACTION_PATH": str(ROOT),
+        "INPUT_PATH": "site",
+        "INPUT_API_URL": "https://pinning.minpin.me/api/v1",
+        "INPUT_IPNS_NAME": "",
+        **inputs,
+    }
+    done = subprocess.run(["bash", "-c", _deploy_script()], env=env, capture_output=True, text=True, check=True)
+    argv = done.stdout.split("\0")[:-1]
+    # After -I, -c, the program and the source directory come the tool's own arguments.
+    assert argv[4:7] == ["site", "--api-url", env["INPUT_API_URL"]]
+    return argv[7:]
+
+
+@pytest.mark.parametrize(
+    ("name", "added"),
+    [("", []), ("release 1", ["--name=release 1"]), ("-rc1 $(id)", ["--name=-rc1 $(id)"])],
+)
+def test_the_name_input_is_passed_as_one_word_only_when_set(tmp_path: Path, name: str, added: list[str]) -> None:
+    assert _tool_arguments(tmp_path, INPUT_NAME=name) == added
+
+
+@pytest.mark.parametrize(
+    ("values", "added"),
+    [
+        (("", "", ""), []),
+        (("www-", "", ""), ["--prune-prefix=www-"]),
+        (("-a $(id)", "-1", "x y"), ["--prune-prefix=-a $(id)", "--prune-keep=-1", "--prune-min-age-hours=x y"]),
+        (("", "3", "0"), ["--prune-keep=3", "--prune-min-age-hours=0"]),
+    ],
+)
+def test_the_pruning_inputs_are_passed_as_one_word_each_only_when_set(
+    tmp_path: Path, values: tuple[str, str, str], added: list[str]
+) -> None:
+    prefix, keep, age = values
+    inputs = {"INPUT_PRUNE_PREFIX": prefix, "INPUT_PRUNE_KEEP": keep, "INPUT_PRUNE_MIN_AGE_HOURS": age}
+    assert _tool_arguments(tmp_path, **inputs) == added
+
+
+@pytest.mark.parametrize("name", ["prune-prefix", "prune-keep", "prune-min-age-hours"])
+def test_the_pruning_inputs_are_off_by_default_and_reach_the_script_through_env(name: str) -> None:
+    declared = re.search(rf"^  {name}:\n((?:    .*\n)+)", ACTION, re.MULTILINE)
+    assert declared is not None
+    assert 'default: ""' in declared.group(1)
+    assert f"INPUT_{name.upper().replace('-', '_')}: ${{{{ inputs.{name} }}}}" in ACTION
+
+
+def test_the_name_input_reaches_the_script_through_env() -> None:
+    assert "INPUT_NAME: ${{ inputs.name }}" in ACTION
+
+
+def test_the_action_and_the_command_line_share_the_default_api_url() -> None:
+    assert f"default: {DEFAULT_API_URL}\n" in ACTION
+    assert DEFAULT_API_URL.endswith("/api/v2")

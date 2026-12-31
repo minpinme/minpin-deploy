@@ -4,7 +4,7 @@ import json
 import stat
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -13,7 +13,7 @@ import pytest
 
 ROOT_CID = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
 
-_FAKE_IPFS = '''#!{python}
+_FAKE_IPFS = """#!{python}
 import json, os, sys, time
 args = sys.argv[1:]
 log = os.environ["FAKE_LOG"]
@@ -29,7 +29,7 @@ if args[0] == "add":
     print(os.environ.get("FAKE_ROOT", "{root}"))
 elif args[:2] == ["dag", "export"]:
     sys.stdout.buffer.write(b"x" * int(os.environ.get("FAKE_CAR_SIZE", "1000")))
-'''
+"""
 
 
 @pytest.fixture
@@ -56,13 +56,29 @@ class Recorded:
     body: bytes
 
 
+#: ``None`` drops the connection without an answer.
+Answer = tuple[int, dict[str, str], bytes] | None
+
+
 @dataclass
 class Fake:
-    """A scripted server: each request takes the next ``(status, headers, body)``."""
+    """A scripted server: each request takes the next ``(status, headers, body)``, unless *live* answers it."""
 
     url: str
-    script: list[tuple[int, dict[str, str], bytes]] = field(default_factory=list)
+    version: str = "v1"
+    script: list[Answer] = field(default_factory=list)
+    live: Callable[[Recorded], Answer] | None = None
     seen: list[Recorded] = field(default_factory=list)
+
+    def refusal(self, reason: str, details: str = "", **extra: object) -> bytes:
+        """An error body in the shape of the version served; *reason* as ``/api/v1`` spells it."""
+        if self.version == "v1":
+            return json.dumps({"error": {"reason": reason, "details": details, **extra}}).encode()
+        flat = {"error": reason.lower(), "detail": details, "status": 0, "title": "", **extra}
+        return json.dumps(flat).encode()
+
+
+VERSIONS = ["v1", "v2"]
 
 
 UPLOAD_ID = "5f0c8c1e-1111-4222-8333-444455556666"
@@ -71,16 +87,32 @@ UPLOAD_PATH = f"/api/v1/uploads/{UPLOAD_ID}"
 ENTRY_PATH = f"{UPLOAD_PATH}/entries/{ENTRY_ID}"
 
 
-def batch(state: str = "open", size: int = 9, chunk_size: int = 4, received: list[int] | None = None,
-          **extra: object) -> bytes:
+def batch(
+    state: str = "open", size: int = 9, chunk_size: int = 4, received: list[int] | None = None, **extra: object
+) -> bytes:
     """A batch body as the chunked upload routes answer it, holding one CAR entry."""
 
-    entry = {"id": ENTRY_ID, "path": "upload.car", "kind": "file", "size": size,
-             "chunk_count": -(-size // chunk_size), "received": received or [], "completed": False}
-    return json.dumps({
-        "id": UPLOAD_ID, "kind": "car", "state": state, "declared_bytes": size, "chunk_size": chunk_size,
-        "expires_at": "2026-01-02T00:00:00+00:00", "entries": [entry], **extra,
-    }).encode()
+    entry = {
+        "id": ENTRY_ID,
+        "path": "upload.car",
+        "kind": "file",
+        "size": size,
+        "chunk_count": -(-size // chunk_size),
+        "received": received or [],
+        "completed": False,
+    }
+    return json.dumps(
+        {
+            "id": UPLOAD_ID,
+            "kind": "car",
+            "state": state,
+            "declared_bytes": size,
+            "chunk_size": chunk_size,
+            "expires_at": "2026-01-02T00:00:00+00:00",
+            "entries": [entry],
+            **extra,
+        }
+    ).encode()
 
 
 def ok_chunk(index: int) -> tuple[int, dict[str, str], bytes]:
@@ -100,7 +132,13 @@ def happy_upload(size: int = 9, chunk_size: int = 4, **recorded: object) -> list
 
 
 @pytest.fixture
-def server() -> Iterator[Fake]:
+def api_version() -> str:
+    """The API version ``server`` serves; a test runs against both by parametrizing this with ``VERSIONS``."""
+    return "v1"
+
+
+@pytest.fixture
+def server(api_version: str) -> Iterator[Fake]:
     holder: list[Fake] = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -108,23 +146,27 @@ def server() -> Iterator[Fake]:
             fake = holder[0]
             length = int(self.headers.get("Content-Length") or 0)
             fake.seen.append(Recorded(self.command, self.path, dict(self.headers.items()), self.rfile.read(length)))
-            status, headers, body = fake.script.pop(0)
-            self.send_response(status)
+            answer = (fake.live(fake.seen[-1]) if fake.live else None) or fake.script.pop(0)
+            if answer is None:
+                self.close_connection = True
+                return
+            status, headers, body = answer
+            self.send_response_only(status)
             for key, value in headers.items():
                 self.send_header(key, value)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
-        do_GET = do_POST = do_PUT = do_DELETE = _handle
+        do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _handle
 
         def log_message(self, *args: object) -> None:
             return None
 
     httpd = HTTPServer(("127.0.0.1", 0), Handler)
-    fake = Fake(url=f"http://127.0.0.1:{httpd.server_port}/api/v1")
+    fake = Fake(url=f"http://127.0.0.1:{httpd.server_port}/api/{api_version}", version=api_version)
     holder.append(fake)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     yield fake
     httpd.shutdown()

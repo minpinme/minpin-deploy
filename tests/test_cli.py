@@ -35,7 +35,10 @@ def _args(site: Path, fake_ipfs: Path, server: Fake, *extra: str) -> list[str]:
 
 
 def test_deploy_prints_cid_url_and_dnslink(
-    site: Path, fake_ipfs: Path, server: Fake, capsys: pytest.CaptureFixture[str],
+    site: Path,
+    fake_ipfs: Path,
+    server: Fake,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     server.script += _upload()
     assert cli.main(_args(site, fake_ipfs, server)) == 0
@@ -49,7 +52,10 @@ def test_deploy_prints_cid_url_and_dnslink(
 
 
 def test_deploy_with_an_ipns_name(
-    site: Path, fake_ipfs: Path, server: Fake, capsys: pytest.CaptureFixture[str],
+    site: Path,
+    fake_ipfs: Path,
+    server: Fake,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     server.script += [*_upload(root_cid=ROOT_CID), (200, {}, b"{}")]
     assert cli.main(_args(site, fake_ipfs, server, "--ipns-name", NAME)) == 0
@@ -60,7 +66,11 @@ def test_deploy_with_an_ipns_name(
 
 
 def test_github_output_file(
-    site: Path, fake_ipfs: Path, server: Fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    site: Path,
+    fake_ipfs: Path,
+    server: Fake,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     target = tmp_path / "gh_output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(target))
@@ -71,8 +81,9 @@ def test_github_output_file(
     )
 
 
-def test_missing_token(site: Path, fake_ipfs: Path, server: Fake, monkeypatch: pytest.MonkeyPatch,
-                       capsys: pytest.CaptureFixture[str]) -> None:
+def test_missing_token(
+    site: Path, fake_ipfs: Path, server: Fake, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     monkeypatch.setenv("MINPIN_TOKEN", "  ")
     assert cli.main(_args(site, fake_ipfs, server)) == EXIT_USAGE
     assert "MINPIN_TOKEN" in capsys.readouterr().err
@@ -110,16 +121,16 @@ def test_auth_failure_exit_code(site: Path, fake_ipfs: Path, server: Fake, capsy
     assert SECRET not in err
 
 
-def test_a_different_root_is_refused(site: Path, fake_ipfs: Path, server: Fake,
-                                     capsys: pytest.CaptureFixture[str]) -> None:
+def test_a_different_root_is_refused(
+    site: Path, fake_ipfs: Path, server: Fake, capsys: pytest.CaptureFixture[str]
+) -> None:
     server.script += _upload(root_cid="bafyother")
     assert cli.main(_args(site, fake_ipfs, server)) == EXIT_SERVER
     assert "different root" in capsys.readouterr().err
     assert len(server.seen) == UPLOAD_REQUESTS
 
 
-def test_a_failed_pin_is_refused(site: Path, fake_ipfs: Path, server: Fake,
-                                 capsys: pytest.CaptureFixture[str]) -> None:
+def test_a_failed_pin_is_refused(site: Path, fake_ipfs: Path, server: Fake, capsys: pytest.CaptureFixture[str]) -> None:
     server.script += [*_upload()[:-1], (200, {}, batch("failed", size=1000, chunk_size=600, error="Not a CAR."))]
     assert cli.main(_args(site, fake_ipfs, server)) == EXIT_SERVER
     assert "could not pin the upload. Not a CAR." in capsys.readouterr().err
@@ -161,7 +172,11 @@ def test_github_outputs_skipped_without_the_variable() -> None:
 
 
 def test_ipfs_never_sees_the_token(
-    site: Path, fake_ipfs: Path, server: Fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    site: Path,
+    fake_ipfs: Path,
+    server: Fake,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     server.script += _upload()
     for name in ("GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
@@ -181,8 +196,30 @@ def test_ipns_name_is_validated_before_building(site: Path, fake_ipfs: Path, ser
     assert server.seen == []
 
 
-def test_a_checkout_is_refused(site: Path, fake_ipfs: Path, server: Fake, tmp_path: Path,
-                               capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize(
+    ("extra", "sent"),
+    [((), None), (("--name", ""), None), (("--name", "release 1"), "release 1"), (("--name=-rc1",), "-rc1")],
+)
+def test_the_name_option_reaches_the_create_body(
+    site: Path, fake_ipfs: Path, server: Fake, extra: tuple[str, ...], sent: str | None
+) -> None:
+    server.script += _upload()
+    assert cli.main(_args(site, fake_ipfs, server, *extra)) == 0
+    assert json.loads(server.seen[0].body).get("name") == sent
+
+
+@pytest.mark.parametrize("name", ["n" * 256, "two\nlines"])
+def test_a_refused_name_builds_no_car_and_sends_nothing(
+    site: Path, fake_ipfs: Path, server: Fake, tmp_path: Path, name: str
+) -> None:
+    assert cli.main(_args(site, fake_ipfs, server, f"--name={name}")) == EXIT_USAGE
+    assert not (tmp_path / "fake.log").exists()
+    assert server.seen == []
+
+
+def test_a_checkout_is_refused(
+    site: Path, fake_ipfs: Path, server: Fake, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     (site / ".git").mkdir()
     (site / ".git" / "config").write_text("token")
     assert cli.main(_args(site, fake_ipfs, server)) == EXIT_USAGE
